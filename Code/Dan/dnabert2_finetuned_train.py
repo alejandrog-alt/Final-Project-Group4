@@ -1,404 +1,305 @@
 #!/usr/bin/env python3
 """
-Training script for DNABERT-2 with full fine-tuning.
+DNABERT-2 (117M) with full fine-tuning: every parameter (transformer backbone +
+classification head) is trained on the promoter task, unlike dnabert2_frozen_train.py,
+which only fits a logistic-regression head on frozen embeddings.
 
-This script:
-1. Loads DNA sequences from ../data/prom_300_all/
-2. Downloads pre-trained DNABERT-2 from Hugging Face
-3. Replaces classification head with binary classification
-4. Fine-tunes ALL parameters (transformer + head) on promoter task
-5. Uses learning rate scheduling and early stopping
-6. Optionally uses mixed precision training for efficiency
-7. Evaluates on test set
-8. Saves fine-tuned model checkpoint
+Improvements over v1:
+  1. Layer-wise LR decay (LLRD): head uses base_lr, each lower transformer layer is
+     scaled by llrd_factor (default 0.9), so pretrained lower layers change slowly.
+  2. Lower default LR (2e-5) with higher weight decay (0.05).
+  3. Early stopping on dev MCC instead of dev loss.
+  4. Reverse complement augmentation: training set doubled by appending rev-comp of
+     each sequence (--no-augment disables).
+  5. Higher warmup ratio (0.10) and patience (3), more epochs (10).
+  6. Label smoothing (0.1) in cross-entropy loss.
+  7. Weight decay raised from 0.01 to 0.05.
 
-Run with:
-    python dnabert2_finetuned_train.py
+The dev split is used only for early stopping (on dev MCC). The test set is scored
+once, with the best-by-dev-MCC checkpoint.
 
-⚠️ REQUIRES GPU with 12GB+ VRAM (ideally 24GB+)
+Run (from Code/Dan):
+    pixi run python dnabert2_finetuned_train.py            # full run
+    pixi run python dnabert2_finetuned_train.py --quick    # smoke test on a tiny subset
 
-Output files:
-    results/dnabert2_finetuned_model/ - Fine-tuned model and tokenizer
-    results/dnabert2_finetuned_test_results.json - Test set metrics
-    results/dnabert2_finetuned_training_log.json - Training history
+Output files (results/):
+    dnabert2_finetuned_state_dict.pt      best checkpoint (backbone + head), loaded by the app
+    dnabert2_finetuned_test_results.json  test metrics, confusion matrix, hyperparameters
+    dnabert2_finetuned_training_log.json  per-epoch train/dev loss and dev MCC
 """
 
+import argparse
 import json
 import logging
+import re
+import time
 from pathlib import Path
-from typing import Optional
 
 import numpy as np
 import pandas as pd
-from sklearn.metrics import (
-    accuracy_score,
-    confusion_matrix,
-    f1_score,
-    matthews_corrcoef,
-    roc_auc_score,
-)
+import torch
+from sklearn.metrics import (accuracy_score, confusion_matrix, f1_score,
+                             matthews_corrcoef, roc_auc_score)
+from torch import nn
+from transformers import get_linear_schedule_with_warmup
 
-# TODO: Uncomment when implementing
-# import torch
-# import torch.nn as nn
-# from torch.utils.data import DataLoader, TensorDataset
-# from transformers import (
-#     AutoTokenizer,
-#     AutoModelForSequenceClassification,
-#     AdamW,
-#     get_linear_schedule_with_warmup,
-# )
-# from tqdm import tqdm
+from dnabert2_finetuned_model import (DNABERT2_NAME, MAX_LENGTH, get_device,
+                                      load_pretrained_dnabert2_for_classification,
+                                      tokenize_sequences)
 
-
-# ── Logging Setup ───────────────────────────────────────────────────────────
-
-logging.basicConfig(
-    level=logging.INFO,
-    format='%(asctime)s - %(levelname)s - %(message)s'
-)
+logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s")
 logger = logging.getLogger(__name__)
 
-
-# ── Hyperparameters ────────────────────────────────────────────────────────
-
-DNABERT2_MODEL = "zhihan1996/DNABERT-2-117M"
-
-# Training parameters
-EPOCHS = 3
-BATCH_SIZE = 8  # Smaller for fine-tuning large model
-LEARNING_RATE = 2e-5  # Typical for transformer fine-tuning
-WARMUP_STEPS = 500
-MAX_GRAD_NORM = 1.0
-EARLY_STOPPING_PATIENCE = 2
+DATA_DIR = Path("../data/prom_300_all")
+RESULTS_DIR = Path("results")
 SEED = 42
 
-# Device
-DEVICE = "cuda"  # TODO: torch.cuda.is_available()
-USE_MIXED_PRECISION = True  # Use float16 for memory efficiency
-
-# Data
-DATA_DIR = "../data/prom_300_all"
-RESULTS_DIR = "results"
-MODEL_SAVE_DIR = f"{RESULTS_DIR}/dnabert2_finetuned_model"
+_COMP_TABLE = str.maketrans("ACGTacgt", "TGCAtgca")
 
 
-# ── Data Loading ────────────────────────────────────────────────────────────
+def rev_comp(seq: str) -> str:
+    return seq[::-1].translate(_COMP_TABLE)
+
+
+def augment_with_rev_comp(seqs: list[str], labels: np.ndarray) -> tuple[list[str], np.ndarray]:
+    """Double training data by appending the reverse complement of each sequence."""
+    return seqs + [rev_comp(s) for s in seqs], np.concatenate([labels, labels])
+
 
 def load_split(name: str) -> tuple[list[str], np.ndarray]:
-    """Load sequences and labels for train/dev/test split."""
-    df = pd.read_csv(f"{DATA_DIR}/{name}.csv")
-    sequences = df["sequence"].tolist()
-    labels = df["label"].to_numpy()
-    return sequences, labels
+    df = pd.read_csv(DATA_DIR / f"{name}.csv")
+    return df["sequence"].tolist(), df["label"].to_numpy()
 
 
-# ── Model Setup ─────────────────────────────────────────────────────────────
+def get_layerwise_optimizer(model, base_lr: float, weight_decay: float,
+                            llrd_factor: float = 0.9) -> torch.optim.AdamW:
+    """AdamW with layer-wise LR decay.
 
-def load_pretrained_dnabert2() -> tuple['AutoTokenizer', 'AutoModelForSequenceClassification']:
+    The classification head uses base_lr. Each transformer encoder layer below it is
+    multiplied by llrd_factor (depth increases toward the embeddings). Bias and
+    LayerNorm parameters are excluded from weight decay throughout.
     """
-    Load pre-trained DNABERT-2 with custom classification head.
+    no_decay_suffixes = ("bias", "LayerNorm.weight")
 
-    TODO: Implement:
-    1. Load tokenizer from Hugging Face
-    2. Load model for sequence classification (num_labels=2)
-    3. Move to GPU
-    4. Enable gradient computation for all parameters
-    5. Return tokenizer and model
+    try:
+        num_layers = len(model.bert.encoder.layer)
+    except AttributeError:
+        logger.warning("LLRD: could not find model.bert.encoder.layer; falling back to flat LR")
+        return torch.optim.AdamW(model.parameters(), lr=base_lr, weight_decay=weight_decay)
 
-    Returns:
-        Tuple of (tokenizer, model) ready for fine-tuning
-    """
-    raise NotImplementedError("DNABERT-2 loading not yet implemented")
+    def lr_for_name(name: str) -> float:
+        if name.startswith("classifier"):
+            return base_lr
+        m = re.search(r"bert\.encoder\.layer\.(\d+)", name)
+        if m:
+            layer_idx = int(m.group(1))
+            # layer (num_layers-1) is closest to head (depth=1), layer 0 is deepest
+            depth = num_layers - layer_idx
+            return base_lr * (llrd_factor ** depth)
+        # embeddings, pooler, or anything else
+        return base_lr * (llrd_factor ** (num_layers + 1))
 
+    # Group parameters by (lr, apply_weight_decay) to minimise the number of groups
+    from collections import defaultdict
+    groups: dict[tuple[float, bool], list] = defaultdict(list)
+    for name, param in model.named_parameters():
+        lr = lr_for_name(name)
+        apply_wd = not any(name.endswith(s) for s in no_decay_suffixes)
+        groups[(lr, apply_wd)].append(param)
 
-def tokenize_sequences(sequences: list[str], tokenizer: 'AutoTokenizer',
-                       max_length: int = 512) -> dict:
-    """
-    Tokenize sequences for DNABERT-2.
+    param_groups = [
+        {"params": params, "lr": lr, "weight_decay": weight_decay if apply_wd else 0.0}
+        for (lr, apply_wd), params in groups.items()
+    ]
 
-    TODO: Implement:
-    1. Tokenize all sequences in batch
-    2. Pad/truncate to max_length
-    3. Return dict with input_ids, attention_mask, token_type_ids
-
-    Args:
-        sequences: List of DNA sequences
-        tokenizer: DNABERT-2 tokenizer
-        max_length: Maximum sequence length
-
-    Returns:
-        Dictionary with tokenized inputs
-    """
-    raise NotImplementedError("Tokenization not yet implemented")
-
-
-# ── Training Loop ───────────────────────────────────────────────────────────
-
-def train_epoch(model: 'AutoModelForSequenceClassification', train_loader: 'DataLoader',
-                optimizer: 'torch.optim.Optimizer', scheduler: 'torch.optim.lr_scheduler.LambdaLR',
-                device: str, use_amp: bool = False) -> float:
-    """
-    Train for one epoch.
-
-    TODO: Implement:
-    1. Set model to training mode
-    2. For each batch:
-       a. Forward pass
-       b. Compute cross-entropy loss
-       c. Backward pass (with mixed precision if enabled)
-       d. Gradient clipping
-       e. Optimizer step
-       f. Scheduler step
-    3. Track and return average loss
-
-    Args:
-        model: DNABERT-2 model for sequence classification
-        train_loader: Training data loader
-        optimizer: AdamW optimizer
-        scheduler: Learning rate scheduler
-        device: 'cuda' or 'cpu'
-        use_amp: Use automatic mixed precision
-
-    Returns:
-        Average training loss for epoch
-    """
-    raise NotImplementedError("Training epoch not yet implemented")
+    min_lr = min(g["lr"] for g in param_groups)
+    max_lr = max(g["lr"] for g in param_groups)
+    logger.info(f"LLRD: {len(param_groups)} param groups, lr range [{min_lr:.2e}, {max_lr:.2e}]")
+    return torch.optim.AdamW(param_groups)
 
 
-def validate_epoch(model: 'AutoModelForSequenceClassification', val_loader: 'DataLoader',
-                   device: str) -> tuple[float, float]:
-    """
-    Validate model on validation set.
-
-    TODO: Implement:
-    1. Set model to eval mode
-    2. For each batch:
-       a. Forward pass (no gradients)
-       b. Compute loss
-       c. Collect predictions and labels
-    3. Compute validation loss and MCC
-    4. Return both metrics
-
-    Args:
-        model: DNABERT-2 model
-        val_loader: Validation data loader
-        device: 'cuda' or 'cpu'
-
-    Returns:
-        Tuple of (average validation loss, MCC score)
-    """
-    raise NotImplementedError("Validation not yet implemented")
+def iterate_batches(encodings: dict, labels: np.ndarray, tokenizer, batch_size: int,
+                    device: str, shuffle: bool):
+    """Yield (input_ids, attention_mask, labels) batches, dynamically padded per batch
+    (encodings holds unpadded token-id lists, one per sequence, from tokenize_sequences)."""
+    order = np.random.permutation(len(labels)) if shuffle else np.arange(len(labels))
+    for i in range(0, len(order), batch_size):
+        idx = order[i:i + batch_size]
+        batch_ids = [encodings["input_ids"][j] for j in idx]
+        padded = tokenizer.pad({"input_ids": batch_ids}, return_tensors="pt")
+        yield (padded["input_ids"].to(device), padded["attention_mask"].to(device),
+               torch.as_tensor(labels[idx], dtype=torch.long).to(device))
 
 
-def fine_tune(model: 'AutoModelForSequenceClassification',
-              train_loader: 'DataLoader', val_loader: 'DataLoader',
-              epochs: int, learning_rate: float, warmup_steps: int,
-              max_grad_norm: float, early_stopping_patience: int,
-              device: str, use_amp: bool = False) -> dict:
-    """
-    Fine-tune DNABERT-2 on promoter detection task.
-
-    TODO: Implement complete fine-tuning loop:
-    1. Create AdamW optimizer
-    2. Create linear learning rate scheduler with warmup
-    3. Optionally create mixed precision scaler
-    4. For each epoch:
-       a. Train one epoch
-       b. Validate
-       c. Save checkpoint if best
-       d. Check early stopping criteria
-    5. Load best model at end
-    6. Return training history
-
-    Args:
-        model: DNABERT-2 model
-        train_loader: Training data loader
-        val_loader: Validation data loader
-        epochs: Number of fine-tuning epochs
-        learning_rate: Initial learning rate (e.g., 2e-5)
-        warmup_steps: Linear warmup for this many steps
-        max_grad_norm: Maximum gradient norm for clipping
-        early_stopping_patience: Patience for early stopping
-        device: 'cuda' or 'cpu'
-        use_amp: Use automatic mixed precision
-
-    Returns:
-        Dictionary with training history (losses, metrics per epoch)
-    """
-    raise NotImplementedError("Fine-tuning loop not yet implemented")
+def run_epoch(model, encodings, labels, tokenizer, batch_size, device, loss_fn,
+              optimizer=None, scheduler=None, max_grad_norm=1.0):
+    """One pass; trains if optimizer is given. Returns (mean loss, promoter probabilities)."""
+    training = optimizer is not None
+    model.train(training)
+    total_loss, probs = 0.0, []
+    for input_ids, attention_mask, y in iterate_batches(encodings, labels, tokenizer,
+                                                        batch_size, device, shuffle=training):
+        with torch.set_grad_enabled(training):
+            out = model(input_ids, attention_mask=attention_mask)
+            loss = loss_fn(out.logits, y)
+        if training:
+            assert optimizer is not None and scheduler is not None
+            optimizer.zero_grad()
+            loss.backward()
+            nn.utils.clip_grad_norm_(model.parameters(), max_grad_norm)
+            optimizer.step()
+            scheduler.step()
+        total_loss += loss.item() * len(y)
+        probs.append(torch.softmax(out.logits, dim=-1)[:, 1].detach().cpu())
+    return total_loss / len(labels), torch.cat(probs).numpy()
 
 
-# ── Evaluation ──────────────────────────────────────────────────────────────
+def compute_metrics(y_true, probs) -> dict:
+    pred = (probs >= 0.5).astype(int)
+    return {
+        "mcc": float(matthews_corrcoef(y_true, pred)),
+        "accuracy": float(accuracy_score(y_true, pred)),
+        "f1": float(f1_score(y_true, pred)),
+        "roc_auc": float(roc_auc_score(y_true, probs)),
+        "confusion_matrix": confusion_matrix(y_true, pred).tolist(),
+    }
 
-def evaluate_model(model: 'AutoModelForSequenceClassification',
-                   test_loader: 'DataLoader', device: str) -> dict:
-    """
-    Evaluate fine-tuned model on test set.
-
-    TODO: Implement:
-    1. Set model to eval mode
-    2. Forward pass on all test batches
-    3. Collect predictions, probabilities, labels
-    4. Compute all metrics: accuracy, F1, MCC, ROC-AUC
-    5. Compute confusion matrix
-    6. Return metrics dictionary
-
-    Args:
-        model: Fine-tuned DNABERT-2 model
-        test_loader: Test data loader
-        device: 'cuda' or 'cpu'
-
-    Returns:
-        Dictionary with test metrics
-    """
-    raise NotImplementedError("Evaluation not yet implemented")
-
-
-def compute_integrated_gradients(model: 'AutoModelForSequenceClassification',
-                                 sequence: str, tokenizer: 'AutoTokenizer',
-                                 device: str, steps: int = 50) -> np.ndarray:
-    """
-    Compute Integrated Gradients for a sequence.
-
-    Shows which nucleotides are most important for the prediction.
-
-    TODO: Implement:
-    1. Tokenize sequence
-    2. Create baseline (zeros or mask tokens)
-    3. Generate interpolated sequences
-    4. Compute gradients for each interpolated sequence
-    5. Integrate along path
-    6. Aggregate gradients by original nucleotide position
-    7. Return attribution scores
-
-    Args:
-        model: Fine-tuned model
-        sequence: DNA sequence
-        tokenizer: DNABERT-2 tokenizer
-        device: 'cuda' or 'cpu'
-        steps: Number of interpolation steps
-
-    Returns:
-        Attribution scores (shape: len(sequence))
-    """
-    raise NotImplementedError("Integrated Gradients not yet implemented")
-
-
-# ── Main ────────────────────────────────────────────────────────────────────
 
 def main():
-    """Main fine-tuning pipeline."""
-    print("=" * 70)
-    print("DNABERT-2 (Full Fine-tuning) Training")
-    print("=" * 70)
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--epochs", type=int, default=10)
+    ap.add_argument("--batch", type=int, default=16)
+    ap.add_argument("--lr", type=float, default=2e-5)
+    ap.add_argument("--warmup-ratio", type=float, default=0.10)
+    ap.add_argument("--max-grad-norm", type=float, default=1.0)
+    ap.add_argument("--patience", type=int, default=3, help="early stopping on dev MCC")
+    ap.add_argument("--weight-decay", type=float, default=0.05)
+    ap.add_argument("--llrd-factor", type=float, default=0.9,
+                    help="per-layer LR decay factor (1.0 = flat LR)")
+    ap.add_argument("--label-smoothing", type=float, default=0.1)
+    ap.add_argument("--augment", action="store_true",
+                    help="double training data with reverse complement of each sequence")
+    ap.add_argument("--quick", action="store_true", help="tiny subset smoke test")
+    args = ap.parse_args()
 
-    # Check GPU availability
-    # TODO: Check torch.cuda.is_available()
-    print(f"\nDevice: {DEVICE}")
-    print(f"Mixed precision training: {USE_MIXED_PRECISION}")
+    suffix = "_quick" if args.quick else ""
+    RESULTS_DIR.mkdir(exist_ok=True)
+    ckpt_path = RESULTS_DIR / f"dnabert2_finetuned_state_dict{suffix}.pt"
 
-    # Set random seeds
+    torch.manual_seed(SEED)
     np.random.seed(SEED)
-    # TODO: torch.manual_seed(SEED)
+    device = get_device()
+    logger.info(f"Device: {device}")
 
-    # Create results directory
-    Path(RESULTS_DIR).mkdir(exist_ok=True)
-    Path(MODEL_SAVE_DIR).mkdir(parents=True, exist_ok=True)
-
-    # ── Load Data ───────────────────────────────────────────────────────────
-    logger.info("Loading data...")
+    # ── Load data ───────────────────────────────────────────────────────────
     train_seqs, y_train = load_split("train")
     val_seqs, y_val = load_split("dev")
     test_seqs, y_test = load_split("test")
+    if args.quick:
+        train_seqs, y_train = train_seqs[:200], y_train[:200]
+        val_seqs, y_val = val_seqs[:50], y_val[:50]
+        test_seqs, y_test = test_seqs[:50], y_test[:50]
 
-    logger.info(f"  Train: {len(y_train):,}  Val: {len(y_val):,}  Test: {len(y_test):,}")
-    logger.info(f"  Class balance (train): {y_train.mean():.3f} positive")
+    if args.augment:
+        train_seqs, y_train = augment_with_rev_comp(train_seqs, y_train)
+        logger.info(f"Rev-comp augmentation: training set doubled to {len(y_train):,} sequences")
+    logger.info(f"Train: {len(y_train):,}  Dev: {len(y_val):,}  Test: {len(y_test):,}")
 
-    # ── Load Pre-trained DNABERT-2 ──────────────────────────────────────────
-    logger.info("Loading pre-trained DNABERT-2...")
-    logger.info(f"  Model: {DNABERT2_MODEL}")
-    tokenizer, model = load_pretrained_dnabert2()
-    logger.info("  Ready for fine-tuning (all parameters trainable)")
+    # ── Load pretrained DNABERT-2 with a binary classification head ─────────
+    logger.info(f"Loading pretrained {DNABERT2_NAME} ...")
+    tokenizer, model = load_pretrained_dnabert2_for_classification(device)
+    n_params = sum(p.numel() for p in model.parameters())
+    logger.info(f"  {n_params:,} trainable parameters")
 
-    # ── Tokenize Data ───────────────────────────────────────────────────────
-    logger.info("Tokenizing sequences...")
-    train_tokens = tokenize_sequences(train_seqs, tokenizer)
-    val_tokens = tokenize_sequences(val_seqs, tokenizer)
-    test_tokens = tokenize_sequences(test_seqs, tokenizer)
+    train_enc = tokenize_sequences(train_seqs, tokenizer)
+    val_enc = tokenize_sequences(val_seqs, tokenizer)
+    test_enc = tokenize_sequences(test_seqs, tokenizer)
 
-    logger.info(f"  Train batch shape: {train_tokens['input_ids'].shape}")
+    # ── Fine-tune ────────────────────────────────────────────────────────────
+    steps_per_epoch = (len(y_train) + args.batch - 1) // args.batch
+    total_steps = steps_per_epoch * args.epochs
+    warmup_steps = int(total_steps * args.warmup_ratio)
 
-    # ── Create DataLoaders ──────────────────────────────────────────────────
-    logger.info("Creating data loaders...")
-    # TODO: Create DataLoaders with tokenized data
-    # train_loader = DataLoader(...)
-    # val_loader = DataLoader(...)
-    # test_loader = DataLoader(...)
+    optimizer = get_layerwise_optimizer(model, base_lr=args.lr,
+                                        weight_decay=args.weight_decay,
+                                        llrd_factor=args.llrd_factor)
+    scheduler = get_linear_schedule_with_warmup(optimizer, warmup_steps, total_steps)
+    loss_fn = nn.CrossEntropyLoss(label_smoothing=args.label_smoothing)
 
-    # ── Fine-tune Model ────────────────────────────────────────────────────
-    logger.info("Starting fine-tuning...")
-    logger.info(f"  Epochs: {EPOCHS}")
-    logger.info(f"  Batch size: {BATCH_SIZE}")
-    logger.info(f"  Learning rate: {LEARNING_RATE}")
-    logger.info(f"  Warmup steps: {WARMUP_STEPS}")
+    logger.info(
+        f"  Epochs {args.epochs}  batch {args.batch}  lr {args.lr}  "
+        f"weight_decay {args.weight_decay}  llrd_factor {args.llrd_factor}  "
+        f"label_smoothing {args.label_smoothing}  "
+        f"warmup {warmup_steps}/{total_steps}  patience {args.patience} (on dev MCC)"
+    )
 
-    # training_history = fine_tune(
-    #     model, train_loader, val_loader,
-    #     epochs=EPOCHS,
-    #     learning_rate=LEARNING_RATE,
-    #     warmup_steps=WARMUP_STEPS,
-    #     max_grad_norm=MAX_GRAD_NORM,
-    #     early_stopping_patience=EARLY_STOPPING_PATIENCE,
-    #     device=DEVICE,
-    #     use_amp=USE_MIXED_PRECISION
-    # )
+    # Early stopping on dev MCC (higher is better)
+    history, best_mcc, best_epoch, bad = [], -1.0, 0, 0
+    start = time.time()
+    for epoch in range(1, args.epochs + 1):
+        t0 = time.time()
+        tr_loss, _ = run_epoch(model, train_enc, y_train, tokenizer, args.batch, device,
+                               loss_fn, optimizer, scheduler, args.max_grad_norm)
+        va_loss, va_probs = run_epoch(model, val_enc, y_val, tokenizer, args.batch, device,
+                                      loss_fn)
+        va_mcc = matthews_corrcoef(y_val, (va_probs >= 0.5).astype(int))
+        history.append({"epoch": epoch, "train_loss": tr_loss, "val_loss": va_loss,
+                        "val_mcc": float(va_mcc)})
+        logger.info(f"  epoch {epoch:2d}  train {tr_loss:.4f}  val {va_loss:.4f}  "
+                    f"val MCC {va_mcc:.4f}  ({time.time()-t0:.0f}s)")
+        if va_mcc > best_mcc:
+            best_mcc, best_epoch, bad = va_mcc, epoch, 0
+            torch.save(model.state_dict(), ckpt_path)
+        else:
+            bad += 1
+            if bad >= args.patience:
+                logger.info("  early stopping")
+                break
+    seconds = time.time() - start
 
-    # ── Evaluate on Test Set ────────────────────────────────────────────────
-    logger.info("Evaluating on test set...")
-    # test_metrics = evaluate_model(model, test_loader, DEVICE)
+    # ── Reload best-by-dev-MCC checkpoint, report dev metrics ───────────────
+    model.load_state_dict(torch.load(ckpt_path, map_location=device, weights_only=True))
+    model.to(device)
+    _, va_probs = run_epoch(model, val_enc, y_val, tokenizer, args.batch, device, loss_fn)
+    dev_metrics = compute_metrics(y_val, va_probs)
+    logger.info(f"Selected epoch {best_epoch}, dev MCC {dev_metrics['mcc']:.4f}")
 
-    test_metrics = {
-        "accuracy": 0.0,  # TODO: Placeholder
-        "f1": 0.0,
-        "mcc": 0.0,
-        "roc_auc": 0.0,
-    }
+    # ── Single test-set evaluation ────────────────────────────────────────────
+    _, test_probs = run_epoch(model, test_enc, y_test, tokenizer, args.batch, device, loss_fn)
+    test_metrics = compute_metrics(y_test, test_probs)
+    logger.info("=== Test set ===")
+    for k in ("mcc", "accuracy", "f1", "roc_auc"):
+        logger.info(f"  {k.upper()}: {test_metrics[k]:.4f}")
+    (tn, fp), (fn, tp) = test_metrics["confusion_matrix"]
+    logger.info(f"  TN={tn} FP={fp} FN={fn} TP={tp}")
 
-    logger.info("\n=== Test Set Results ===")
-    for metric, value in test_metrics.items():
-        logger.info(f"  {metric.upper()}: {value:.4f}")
-
-    # ── Save Model ──────────────────────────────────────────────────────────
-    logger.info("Saving fine-tuned model...")
-    # model.save_pretrained(MODEL_SAVE_DIR)
-    # tokenizer.save_pretrained(MODEL_SAVE_DIR)
-    logger.info(f"  Model saved to {MODEL_SAVE_DIR}/")
-
-    # ── Save Results ────────────────────────────────────────────────────────
-    final_results = {
-        "model": "DNABERT-2 (Full Fine-tuning)",
+    # ── Save results ──────────────────────────────────────────────────────────
+    out = {
+        "model": "DNABERT-2 (Full Fine-tuning v2)",
         "hyperparameters": {
-            "pretrained_model": DNABERT2_MODEL,
-            "epochs": EPOCHS,
-            "batch_size": BATCH_SIZE,
-            "learning_rate": LEARNING_RATE,
-            "warmup_steps": WARMUP_STEPS,
-            "max_grad_norm": MAX_GRAD_NORM,
-            "early_stopping_patience": EARLY_STOPPING_PATIENCE,
-            "mixed_precision": USE_MIXED_PRECISION,
+            "pretrained_model": DNABERT2_NAME,
+            "epochs": args.epochs,
+            "batch_size": args.batch,
+            "learning_rate": args.lr,
+            "warmup_steps": warmup_steps,
+            "max_grad_norm": args.max_grad_norm,
+            "early_stopping_patience": args.patience,
+            "early_stopping_criterion": "dev MCC",
+            "max_length": MAX_LENGTH,
+            "n_params": n_params,
+            "weight_decay": args.weight_decay,
+            "llrd_factor": args.llrd_factor,
+            "label_smoothing": args.label_smoothing,
+            "rev_comp_augmentation": args.augment,
         },
-        "test_metrics": {
-            k: v if not isinstance(v, np.ndarray) else v.tolist()
-            for k, v in test_metrics.items()
-        },
+        "best_epoch": best_epoch,
+        "dev_mcc": dev_metrics["mcc"],
+        "train_seconds": seconds,
+        "test_metrics": test_metrics,
     }
-
-    with open(f"{RESULTS_DIR}/dnabert2_finetuned_test_results.json", "w") as f:
-        json.dump(final_results, f, indent=2)
-
-    logger.info(f"  Results saved to {RESULTS_DIR}/dnabert2_finetuned_test_results.json")
-    logger.info("\n" + "=" * 70)
+    (RESULTS_DIR / f"dnabert2_finetuned_test_results{suffix}.json").write_text(json.dumps(out, indent=2))
+    (RESULTS_DIR / f"dnabert2_finetuned_training_log{suffix}.json").write_text(json.dumps(history, indent=2))
+    logger.info(f"Saved checkpoint and results to {RESULTS_DIR}/")
 
 
 if __name__ == "__main__":
