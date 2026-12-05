@@ -10,4 +10,4 @@ einops
 joblib
 numpy
 pandas
-streamlit
+streamlit==1.64.0
