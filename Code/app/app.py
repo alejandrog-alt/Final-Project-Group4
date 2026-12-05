@@ -424,6 +424,11 @@ with tab1:
                 "- **coef**: Logistic regression coefficient (higher = more promoter-like)\n"
                 "- **contribution**: tfidf × coef (actual impact on prediction)"
             )
+        elif isinstance(selected_model, AlejandroModel) and selected_model.entry["kind"].startswith("dnabert2"):
+            # Changing every letter means 900 DNABERT-2 predictions: slow on the free online server
+            # (it can get the app throttled), so this explanation only runs when someone asks for it.
+            if st.button("🔍 Explain this prediction (about 1–2 minutes online)", key="explain_dnabert"):
+                show_base_attribution(selected_model, sequence_input)
         elif isinstance(selected_model, (BiLSTMModel, DNABERT2FrozenModel, DNABERT2FineTunedModel,
                                          AlejandroModel)):  # in-silico mutagenesis
             show_base_attribution(selected_model, sequence_input)

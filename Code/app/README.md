@@ -1,6 +1,8 @@
 # Team app: human promoter detection
 
-**Online:** _add the Streamlit Community Cloud link here after deploying_
+**Online:** https://promoter-detector-group4.streamlit.app
+
+If the app is asleep (no visits for 12 hours), click the button to wake it up and wait 1–2 minutes.
 
 Pick a model, paste a 300-letter DNA sequence (A, C, G, T), and see the prediction and an explanation of what drove it.
 
