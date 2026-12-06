@@ -57,7 +57,8 @@ class DownloadedAlejandroModel(AlejandroModel):
         if self._run is None and not (self.folder / self.entry["file"]).exists():
             from huggingface_hub import snapshot_download
             self.folder = Path(snapshot_download(
-                HF_REPO, allow_patterns=["models.json", "dnabert2_hf/*", f"{self.name}.*"]))
+                HF_REPO, allow_patterns=["alejandro/models.json", "alejandro/dnabert2_hf/*",
+                                         f"alejandro/{self.name}.*"])) / "alejandro"
         return super().logits(sequences)
 
 # BiLSTM checkpoints (one per tokenizer), in dropdown order
